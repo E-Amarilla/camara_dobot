@@ -21,6 +21,9 @@ async function robotAuto() {
   const nuevos = R.visto === null ? [] : a.historial.filter((h) => h.id > R.visto);
   R.visto = a.historial.length ? a.historial[0].id : 0;
   for (const h of nuevos.reverse()) if (h.resultado !== "retirado") toast(`Producto #${h.producto} ${h.resultado === "fallido" ? "NO RETIRADO, falló el brazo" : "NO RETIRADO"}: ${h.detalle}`, "bad robot");
+  const mb = a.banda.error || (a.banda.motivo !== "se pulsó PARAR" && a.banda.motivo) || null;
+  if (mb && mb !== R.avisoBanda) toast(`BANDA: ${mb}`, "bad robot");
+  R.avisoBanda = mb;
   if (a.activo) R.motivoOculto = null;
   R.auto = a;
   pintarFlotante();
@@ -36,7 +39,8 @@ function pintarFlotante() {
   const p = a.pendientes[0];
   $("span", f).textContent = mal ? `Descarte automático APAGADO: ${a.motivo}`
     : a.en_curso !== null ? `Retirando el producto #${a.en_curso}`
-    : p ? `Producto #${p.producto}: el brazo sale en ${num(p.faltan_s)} s` : "Descarte automático encendido";
+    : a.espera !== null ? `Producto #${a.espera}: esperando al brazo`
+    : p ? `Producto #${p.producto}: banda y brazo en ${num(p.faltan_s)} s` : "Descarte automático encendido";
 }
 document.addEventListener("DOMContentLoaded", () => {
   const f = document.createElement("div");
@@ -49,7 +53,102 @@ document.addEventListener("DOMContentLoaded", () => {
   (async function ciclo() { await robotAuto(); if (!R.remoto) setTimeout(ciclo, 700); })();
 });
 
-// ---------- hoja ----------
+// ---------- banda (salida 2: 1 en marcha, 0 frenada) ----------
+const seg = (x) => String(x).replace(".", ",");
+const textoAncho = (aj) => `Ancho de la pinza: ${aj.ancho_pinza ? `${num(aj.ancho_pinza)} mm.` : "sin guardar."}${aj.ancho_max === null ? "" : ` Con estas posiciones cabe una pinza de hasta ${num(aj.ancho_max)} mm.`}`;
+function pintarBanda(b) {
+  const [t, k] = b.error ? ["Sin confirmar", "bad"] : b.frenada_por !== null ? ["Frenada por defecto", "warn"] : b.salida === 1 ? ["En marcha", "ok"] : b.salida === 0 ? ["Frenada", "neutral"] : ["Sin usar", "neutral"];
+  $("#b-pill").innerHTML = `<span class="pill ${k}">${t}</span>`;
+  const x = $("#b-boton");
+  x.textContent = b.encendida ? "Apagar banda" : "Encender banda";
+  x.className = `big ${b.encendida ? "stop" : "go"}`;
+  $("#b-info").textContent = b.frenada_por !== null ? `Arranca cuando el brazo suba con el producto #${b.frenada_por}` : b.pendientes ? "Defecto detectado: se va a frenar" : "";
+  const avisos = [b.error && `Atención: ${b.error}`, b.motivo && `La banda quedó apagada: ${b.motivo}`, b.espera_larga && "La banda sigue frenada y el brazo todavía no tomó el producto. Si no va a ir, pulse Apagar y Encender banda"].filter(Boolean);
+  $("#b-error").hidden = !avisos.length;
+  $("#b-error").textContent = avisos.join(". ");
+  const p = $("#b-param");
+  if (p) p.textContent = `Con el descarte automático encendido, frena ${seg(b.frenar_s)} s después de la última imagen con el producto defectuoso entero, y en ese momento sale el brazo. Vuelve a arrancar cuando el brazo sube con el producto.`;
+}
+async function botonBanda(ev) {
+  const x = ev.currentTarget;
+  x.disabled = true;
+  try { await robotApi(R.auto.banda.encendida ? "banda/apagar" : "banda/encender"); }
+  catch (e) { toast(e.message, "bad"); }
+  x.disabled = false;
+  robotAuto();
+}
+
+// ---------- hoja 6: configuración ----------
+async function viewRobotConfig(v) {
+  const o = await robotLeer("opciones");
+  let aj = o.ajustes;
+  R.auto = await robotLeer("auto");
+  const a = R.auto, b = a.banda;
+  v.innerHTML = `
+  <div class="view-head"><div><h1>Banda</h1><p>Tiempo de la banda, velocidad del brazo y datos de la pinza. Las posiciones se graban en la hoja Robot.</p></div></div>
+  <button id="r-parar">PARAR (Esc)</button>
+  <div class="split">
+    <div class="stack">
+      <div class="panel" id="r-banda"><div class="panel-head"><h2>Banda</h2><span id="b-pill"></span></div>
+        <p class="muted">Salida 2 del robot: en 1 la banda anda, en 0 está frenada.</p>
+        <div class="row"><button id="b-boton" class="big"></button><span id="b-info" class="muted"></span></div>
+        <div id="b-error" class="note bad" style="margin-top:10px" hidden></div><hr>
+        <div class="row" style="margin-top:10px"><label class="f">Frenar a los (segundos desde la última imagen con el producto entero)<input id="c-frenar" type="number" min="0" max="${b.tiempo_max_s}" step="0.1" value="${b.frenar_s}"></label>
+          <button id="c-guardar-banda" class="primary">Guardar</button></div>
+        <p class="faint">Cuenta desde el último cuadro en que el producto con defecto se ve entero, justo antes de empezar a salir de la imagen.</p>
+        <p class="faint">Solo actúa con la banda encendida desde aquí y el descarte automático encendido. Vuelve a arrancar sola cuando el brazo sube con el producto, antes de descartarlo.</p>
+        <p class="faint">El brazo sale en cuanto la banda se frena. Si todavía está descartando otro producto, la banda lo espera frenada.</p></div>
+    </div>
+    <div class="stack">
+      <div class="panel"><h2>Brazo</h2>
+        <div class="row"><label class="f">Velocidad del brazo<select id="a-vel">${o.velocidades.map((x) => `<option value="${x}"${x === a.velocidad ? " selected" : ""}>${x} mm/s</option>`).join("")}</select></label>
+          <button id="a-guardar" class="primary">Guardar</button></div>
+        <p class="faint">Se puede cambiar en marcha. El brazo no tiene tiempo propio: sale cuando se frena la banda.</p></div>
+      <div class="panel"><h2>Pinza y colisión</h2>
+        <div class="row"><label class="f">Peso de la pinza (kg)<input id="r-peso" type="number" min="0" max="${aj.peso_max}" step="0.05" value="${aj.peso_kg}"></label>
+          <label class="f">Sensibilidad de colisión<select id="r-sens"><option value="">No cambiar (la del robot)</option>${aj.sensibilidades.map((n) => `<option value="${n}"${n === aj.sensibilidad ? " selected" : ""}>${n}${n === 1 ? " (menos sensible)" : n === 5 ? " (más sensible)" : ""}</option>`).join("")}</select></label>
+          <button id="r-guardar-ajustes">Guardar</button></div>
+        <p id="r-ajustes-t" class="muted"></p>
+        <p class="faint">Ponga el peso real: si es incorrecto, el robot puede detectar choques falsos o tardar en notar uno de verdad. El peso se aplica al habilitar.</p><hr>
+        <div class="row"><label class="f">Ancho de la pinza abierta, a lo ancho de la banda (mm)<input id="r-ancho" type="number" min="1" max="500" step="1" value="${aj.ancho_pinza ?? ""}"></label>
+          <button id="r-guardar-ancho">Guardar</button></div>
+        <p id="r-ancho-t" class="muted"></p>
+        <p class="faint">Es una medida de seguridad: sirve para comprobar que la pinza cabe entre los bordes antes de bajar. No cambia cuánto se abre la pinza, que solo tiene abierto y cerrado.</p></div>
+    </div>
+  </div>`;
+  function pintar() {
+    pintarBanda(R.auto.banda);
+    $("#r-guardar-ajustes").disabled = $("#r-guardar-ancho").disabled = R.auto.activo;
+    $("#r-ancho-t").textContent = textoAncho(aj);
+    $("#r-ajustes-t").textContent = `Guardado: ${num(aj.peso_kg, 2)} kg, sensibilidad ${aj.sensibilidad ?? "del robot"}.${aj.peso_pendiente ? " EL PESO AÚN NO SE HA APLICADO: pulse Deshabilitar y luego Habilitar." : ""}${R.auto.activo ? " Para cambiarlo, apague antes el descarte automático." : ""}`;
+  }
+  // un campo vacío no debe guardarse como 0
+  const valor = (id, texto) => { const x = $(id).value.trim(); if (x === "") toast(texto, "bad"); return x === "" ? null : Number(x); };
+  async function ajustar(ruta, cuerpo, texto) {
+    try { aj = await robotApi(ruta, cuerpo); toast(texto, "ok"); } catch (e) { toast(e.message, "bad"); }
+    if (R.pintar === pintar) pintar();
+  }
+  $("#r-parar").onclick = robotParar;
+  $("#b-boton").onclick = botonBanda;
+  $("#c-guardar-banda").onclick = (ev) => {
+    const f = valor("#c-frenar", "Indique a los cuántos segundos frenar");
+    if (f !== null) act(ev.target, () => robotApi("banda", { frenar_s: f }, "PUT"), "Tiempo de la banda guardado").then(robotAuto);
+  };
+  $("#a-guardar").onclick = (ev) => {
+    act(ev.target, () => robotApi("auto", { velocidad: +$("#a-vel").value }, "PUT"), "Velocidad guardada").then(robotAuto);
+  };
+  $("#r-guardar-ajustes").onclick = () => {
+    const peso = valor("#r-peso", "Indique el peso de la pinza en kg"), sens = $("#r-sens").value;
+    if (peso !== null) ajustar("ajustes", { peso_kg: peso, sensibilidad: sens === "" ? null : +sens }, "Ajustes guardados");
+  };
+  $("#r-guardar-ancho").onclick = () => { const x = valor("#r-ancho", "Indique el ancho en mm"); if (x !== null) ajustar("pinza", { ancho: x }, "Ancho de la pinza guardado"); };
+  R.pintar = pintar;
+  onLeave(() => { if (R.pintar === pintar) R.pintar = null; pintarFlotante(); });
+  pintar();
+  pintarFlotante();
+}
+
+// ---------- hoja 5 ----------
 async function viewRobot(v) {
   const o = await robotLeer("opciones");
   let aj = o.ajustes;   // guardados en este equipo: se ven aunque no haya conexión con el robot
@@ -65,11 +164,8 @@ async function viewRobot(v) {
   <div class="split">
     <div class="stack">
       <div class="panel" id="r-auto"><div class="panel-head"><h2>Descarte automático</h2><span id="a-pill"></span></div>
-        <p class="muted">Con la inspección en vivo en marcha, cuando un producto con DEFECTO sale de la imagen el brazo espera el delay y hace «Tomar y descartar».</p>
-        <div class="row"><label class="f">Delay de disparo (segundos)<input id="a-delay" type="number" min="0" max="${R.auto.delay_max_s}" step="0.1" value="${R.auto.delay_s}"></label>
-          <label class="f">Velocidad del brazo<select id="a-vel">${opciones(R.auto.velocidad)}</select></label>
-          <button id="a-guardar" class="primary">Guardar</button><span class="faint" id="a-guardado"></span></div>
-        <p class="faint">Cuenta desde la última imagen del producto hasta que el brazo arranca. Se puede cambiar en marcha. Confirmar la salida tarda unos 0,5 s: con un delay menor, el brazo sale en cuanto se confirma.</p>
+        <p class="muted">Con la inspección en vivo en marcha, cuando un producto con DEFECTO empieza a salir de la imagen se frena la banda y, en ese momento, el brazo sale y hace «Tomar y descartar».</p>
+        <p class="faint"><span id="a-guardado"></span> <a href="#/robot-config">Cambiar</a></p>
         <div class="row"><button id="a-boton" class="big"></button><span id="a-info" class="muted"></span></div>
         <div id="a-motivo" class="note bad" style="margin-top:10px" hidden></div></div>
       <div class="panel"><h2>Últimos descartes</h2><div id="a-hist"></div></div>
@@ -80,21 +176,16 @@ async function viewRobot(v) {
     │   └────producto──────┘   │</pre>
         <p class="muted">La 8 es el sitio donde se deja el producto, fuera del dibujo. Grabe del 1 al 6 en línea recta, cruzando la banda, siempre con el mismo punto de la pinza.</p>
         <div class="robot-puntos">${o.nombres.map((n, i) => `<button data-punto="${i}">Grabar ${i + 1}. ${esc(n)}</button><span></span>`).join("")}</div><hr>
-        <div class="row"><label class="f">Ancho de la pinza abierta, a lo ancho de la banda (mm)<input id="r-ancho" type="number" min="1" max="500" step="1" value="${aj.ancho_pinza ?? ""}"></label>
-          <button id="r-guardar-ancho">Guardar</button><span class="spacer"></span><button id="r-borrar" class="danger">Borrar todas las posiciones</button></div>
-        <p id="r-ancho-t" class="muted"></p>
-        <p class="faint">Es una medida de seguridad: sirve para comprobar que la pinza cabe entre los bordes antes de bajar. No cambia cuánto se abre la pinza, que solo tiene abierto y cerrado.</p></div>
+        <div class="row"><span id="r-ancho-t" class="muted"></span><span class="spacer"></span><button id="r-borrar" class="danger">Borrar todas las posiciones</button></div></div>
     </div>
     <div class="stack">
       <div class="panel"><h2>Estado</h2><div id="r-estado">Conectando...</div>
         <div class="row" style="margin-top:10px"><button id="r-habilitar" class="go">Habilitar</button><button id="r-deshabilitar">Deshabilitar</button><button id="r-cabezal">Posicionar cabezal (180°)</button></div>
         <p id="r-cabezal-t" class="muted"></p></div>
-      <div class="panel"><h2>Pinza y colisión</h2>
-        <div class="row"><label class="f">Peso de la pinza (kg)<input id="r-peso" type="number" min="0" max="${aj.peso_max}" step="0.05" value="${aj.peso_kg}"></label>
-          <label class="f">Sensibilidad de colisión<select id="r-sens"><option value="">No cambiar (la del robot)</option>${aj.sensibilidades.map((n) => `<option value="${n}"${n === aj.sensibilidad ? " selected" : ""}>${n}${n === 1 ? " (menos sensible)" : n === 5 ? " (más sensible)" : ""}</option>`).join("")}</select></label>
-          <button id="r-guardar-ajustes">Guardar</button></div>
-        <p id="r-ajustes-t" class="muted"></p>
-        <p class="faint">Ponga el peso real: si es incorrecto, el robot puede detectar choques falsos o tardar en notar uno de verdad. El peso se aplica al habilitar.</p></div>
+      <div class="panel" id="r-banda"><div class="panel-head"><h2>Banda</h2><span id="b-pill"></span></div>
+        <div class="row"><button id="b-boton" class="big"></button><span id="b-info" class="muted"></span></div>
+        <div id="b-error" class="note bad" style="margin-top:10px" hidden></div>
+        <p class="faint"><span id="b-param"></span> <a href="#/robot-config">Cambiar</a></p></div>
       <div class="panel"><h2>Producto</h2>
         <div class="row"><button id="r-ciclo" class="primary big">Tomar y descartar</button><label class="f">Velocidad<select id="r-vel">${opciones(vel)}</select></label></div>
         <div class="row" style="margin-top:10px"><button id="r-buscar">Buscar</button><button id="r-descartar">Descartar</button><button id="r-espera">Ir encima (espera)</button><button id="r-retirar">Retirar (subir)</button></div>
@@ -137,10 +228,11 @@ async function viewRobot(v) {
     b.className = `big ${a.activo ? "stop" : "go"}`;
     b.disabled = !a.activo && (R.ocupado || !e);
     const p = a.pendientes[0];
-    $("#a-info").textContent = a.en_curso !== null ? `Retirando el producto #${a.en_curso}` : p ? `Producto #${p.producto}: sale en ${num(p.faltan_s)} s` : a.activo ? "Esperando un producto con defecto" : "";
+    $("#a-info").textContent = a.en_curso !== null ? `Retirando el producto #${a.en_curso}` : p ? `Producto #${p.producto}: banda y brazo en ${num(p.faltan_s)} s` : a.activo ? "Esperando un producto con defecto" : "";
     $("#a-motivo").hidden = a.activo || !a.motivo;
     $("#a-motivo").textContent = a.motivo ? `Se apagó: ${a.motivo}` : "";
-    $("#a-guardado").textContent = `Guardado: ${String(a.delay_s).replace(".", ",")} s a ${a.velocidad} mm/s`;
+    pintarBanda(a.banda);
+    $("#a-guardado").textContent = `Velocidad del brazo: ${a.velocidad} mm/s.`;
     const t = a.totales;
     $("#a-hist").innerHTML = `<div class="figures"><div class="fig ok"><div class="v">${t.retirado || 0}</div><div class="l">Retirados</div></div><div class="fig bad"><div class="v">${t.no_retirado || 0}</div><div class="l">No retirados</div></div><div class="fig bad"><div class="v">${t.fallido || 0}</div><div class="l">Fallidos</div></div></div>
       ${a.historial.length ? `<table style="margin-top:10px"><thead><tr><th>Hora</th><th>Producto</th><th>Resultado</th><th>Detalle</th></tr></thead><tbody>${a.historial.slice(0, 12).map((h) => `<tr><td>${h.hora}</td><td>#${h.producto}</td><td><span class="pill ${RES[h.resultado][1]}">${RES[h.resultado][0]}</span></td><td>${esc(h.detalle)}</td></tr>`).join("")}</tbody></table>` : `<p class="faint">Todavía no hubo descartes desde que arrancó el programa.</p>`}`;
@@ -152,11 +244,9 @@ async function viewRobot(v) {
     if ($("[name=r-paso]:checked").value === "50") $('[data-eje=z][data-sentido="-1"]').disabled = true;
     $$("[data-punto]").forEach((x) => { x.disabled = !listo || !e.cabezal_listo; });
     $("#r-habilitar").disabled = !e || R.ocupado || !!e.alarma || a.activo;
-    $("#r-borrar").disabled = $("#r-guardar-ancho").disabled = R.ocupado || a.activo;
-    $("#r-guardar-ajustes").disabled = R.ocupado || a.activo;
+    $("#r-borrar").disabled = R.ocupado || a.activo;
     if (e) aj = e.ajustes;
-    $("#r-ancho-t").textContent = `${aj.ancho_pinza ? `Guardado: ${num(aj.ancho_pinza)} mm.` : "Sin guardar."}${aj.ancho_max === null ? "" : ` Con estas posiciones cabe una pinza de hasta ${num(aj.ancho_max)} mm.`}`;
-    $("#r-ajustes-t").textContent = `Guardado: ${num(aj.peso_kg, 2)} kg, sensibilidad ${aj.sensibilidad ?? "del robot"}.${aj.peso_pendiente ? " EL PESO AÚN NO SE HA APLICADO: pulse Deshabilitar y luego Habilitar." : ""}`;
+    $("#r-ancho-t").textContent = textoAncho(aj);
     $("#r-cabezal").disabled = !listo || e.cabezal_listo;
     $("#r-espera").disabled = $("#r-buscar").disabled = !listo || !!e.problema || !e.cabezal_listo;
     $("#r-ciclo").disabled = $("#r-descartar").disabled = $("#r-espera").disabled || !e.puntos[7];
@@ -171,11 +261,7 @@ async function viewRobot(v) {
   }
 
   $("#r-parar").onclick = robotParar;
-  $("#a-guardar").onclick = (ev) => {
-    const d = $("#a-delay").value.trim();
-    if (d === "") { toast("Indique el delay en segundos", "bad"); return; }
-    act(ev.target, () => robotApi("auto", { delay_s: Number(d), velocidad: +$("#a-vel").value }, "PUT"), "Parámetros guardados").then(robotAuto);
-  };
+  $("#b-boton").onclick = botonBanda;
   $("#a-boton").onclick = async () => {
     if (R.auto.activo) await orden("auto/apagar");
     else if (confirmBox("El brazo se moverá SOLO cuando salga un producto con defecto. ¿La zona está despejada y la parada de emergencia a mano?")) await orden("auto/activar");
@@ -196,18 +282,6 @@ async function viewRobot(v) {
   $$("[data-eje]").forEach((x) => { x.onclick = () => orden("mover", { eje: x.dataset.eje, sentido: +x.dataset.sentido, paso: +$("[name=r-paso]:checked").value }); });
   $("#r-pasos").onchange = pintar;
   $$("[data-punto]").forEach((x) => { const i = +x.dataset.punto; x.onclick = () => { if (!R.estado.puntos[i] || confirmBox(`¿Sustituir la posición ${i + 1}?`)) orden(`puntos/${i + 1}`); }; });
-  async function guardar(ruta, cuerpo, texto) {
-    const d = await orden(ruta, cuerpo);
-    if (!d) return;
-    aj = d; toast(texto, "ok");
-    if (enPantalla()) pintar();
-  }
-  $("#r-guardar-ancho").onclick = () => guardar("pinza", { ancho: +$("#r-ancho").value }, "Ancho de la pinza guardado");
-  $("#r-guardar-ajustes").onclick = () => {
-    const peso = $("#r-peso").value.trim(), sens = $("#r-sens").value;
-    if (peso === "") { toast("Indique el peso de la pinza en kg", "bad"); return; }
-    guardar("ajustes", { peso_kg: Number(peso), sensibilidad: sens === "" ? null : +sens }, "Ajustes guardados");
-  };
   $("#r-borrar").onclick = () => { if (confirmBox("¿Borrar todas las posiciones grabadas?")) orden("borrar-puntos"); };
 
   R.estado = null; R.pintar = pintar;

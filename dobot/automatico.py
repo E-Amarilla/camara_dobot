@@ -1,10 +1,8 @@
-"""Descarte automático: lanza "Tomar y descartar" un tiempo después de que un producto con defecto
-salga de la imagen.
+"""Descarte automático: lanza "Tomar y descartar" en cuanto la banda se frena por un producto con defecto.
 
-- El delay cuenta desde la última imagen en que se vio el producto hasta que el brazo arranca. Se
-  puede cambiar en marcha: vale también para los productos que ya están esperando su turno.
-- El brazo va siempre al mismo punto, así que ir tarde es agarrar otro producto. Si al vencer el
-  delay está ocupado, no va: el producto queda anotado como "no retirado".
+- El único tiempo es el de la banda (dobot/marcha.py): el brazo sale al confirmar el robot que la frenó.
+- Si al frenarse la banda el brazo todavía está descartando otro producto, sale al quedar libre: el
+  producto lo espera quieto.
 - Arranca siempre apagado. Parar, una alarma o un fallo lo apagan y cancelan lo pendiente.
 """
 import json
@@ -21,26 +19,25 @@ from dobot.robot import REPOSO, ErrorRobot
 
 log = logging.getLogger(__name__)
 
-DELAY_MAX_S = 120.0
-# Confirmar la salida tarda unos 0,5 s (15 cuadros a 30 FPS): con un delay menor se sale con ese
-# retraso. Más tarde que esto, el producto ya no está donde se lo espera.
+# Si la banda se frenó más tarde que esto respecto de lo previsto, el producto ya no está donde se lo espera.
 TARDE_MAX_S = 1.25
 EN_ESPERA_MM = 2.0
 VIGILAR_S = 1.0            # cada cuánto se comprueba el robot mientras no se mueve
-SIN_VIGILAR_S = 0.5        # justo antes de una salida no se consulta, para no retrasarla
 HISTORIAL = 50
 
 
 class Automatico:
-    def __init__(self, control, archivo, vigilar_s=VIGILAR_S):
-        self.control = control
+    def __init__(self, control, banda, archivo, vigilar_s=VIGILAR_S):
+        self.control, self.banda = control, banda
+        banda.al_frenar = self.banda_frenada
         self._archivo = Path(archivo)
         self._vigilar_s = vigilar_s
         self._cond = threading.Condition()
-        self.delay_s, self.velocidad = 1.0, 100
+        self.velocidad = 100
         self.activo = False
         self.motivo = None             # por qué se apagó solo
-        self._pendientes = []          # {"producto", "visto"}
+        self._espera = None            # producto con la banda ya frenada, a la espera del brazo
+        self._atendidos = set()        # ya se decidió si el brazo va: no se repite
         self._en_curso = None
         self._turno = 0                # cambia al apagar: invalida un ciclo que esté por empezar
         self.totales = Counter()
@@ -49,29 +46,25 @@ class Automatico:
         self._fin = False
         if self._archivo.exists():
             datos = json.loads(self._archivo.read_text(encoding="utf-8"))
-            self._validar(datos["delay_s"], datos["velocidad"])
-            self.delay_s, self.velocidad = float(datos["delay_s"]), datos["velocidad"]
+            self._validar(datos["velocidad"])
+            self.velocidad = datos["velocidad"]
         self._hilo = threading.Thread(target=self._bucle, name="descarte-automatico", daemon=True)
         self._hilo.start()
 
     # --- parámetros ---
     @staticmethod
-    def _validar(delay_s, velocidad):
-        if not (math.isfinite(delay_s) and 0 <= delay_s <= DELAY_MAX_S):
-            raise Rechazado(f"El delay debe estar entre 0 y {DELAY_MAX_S:.0f} segundos")
+    def _validar(velocidad):
         if velocidad not in VELOCIDADES:
             raise Rechazado("Velocidad no válida")
 
-    def configurar(self, delay_s, velocidad):
-        self._validar(delay_s, velocidad)
+    def configurar(self, velocidad):
+        self._validar(velocidad)
         with self._cond:
             self._archivo.parent.mkdir(parents=True, exist_ok=True)
             temporal = self._archivo.with_suffix(".tmp")
-            temporal.write_text(json.dumps({"delay_s": delay_s, "velocidad": velocidad}, indent=2),
-                                encoding="utf-8")
+            temporal.write_text(json.dumps({"velocidad": velocidad}, indent=2), encoding="utf-8")
             os.replace(temporal, self._archivo)
-            self.delay_s, self.velocidad = float(delay_s), velocidad
-            self._cond.notify_all()
+            self.velocidad = velocidad
 
     # --- encender y apagar ---
     def _impedimento(self, e):
@@ -88,7 +81,6 @@ class Automatico:
             return "falta Posicionar cabezal"
         if e["pinza_cerrada"]:
             return "la pinza está cerrada: ábrela antes"
-        # El delay solo sirve si el brazo sale siempre del mismo sitio.
         if math.dist(e["pose"][:3], self.control._espera()) > EN_ESPERA_MM:
             return "el brazo no está en la posición de espera: pulsa Ir encima (espera)"
         return None
@@ -99,16 +91,20 @@ class Automatico:
             raise Rechazado(f"No se puede activar: {impedimento}")
         with self._cond:
             self.activo, self.motivo = True, None
-            self._pendientes.clear()
+            self._espera = None
+            self._atendidos.clear()
             self._cond.notify_all()
 
     def apagar(self, motivo=None):
+        """motivo None: lo apagó el operario."""
         with self._cond:
             if self.activo:
                 self.motivo = motivo
+                # tras un fallo no se espera al brazo; si lo apagó el operario, el ciclo en curso termina
+                self._cancelar(motivo or "se apagó el descarte automático",
+                               None if motivo else self._en_curso)
             self.activo = False
             self._turno += 1
-            self._cancelar(motivo or "automático apagado")
             self._cond.notify_all()
 
     def parar(self):
@@ -119,13 +115,14 @@ class Automatico:
     def cancelar(self, motivo):
         """Olvida los productos que esperan; un ciclo ya empezado termina."""
         with self._cond:
-            self._cancelar(motivo)
-            self._cond.notify_all()
+            self._cancelar(motivo, self._en_curso)
+            self._atendidos.clear()     # otra inspección vuelve a numerar los productos
 
-    def _cancelar(self, motivo):
-        for p in self._pendientes:
-            self._anotar(p["producto"], "no_retirado", motivo)
-        self._pendientes.clear()
+    def _cancelar(self, motivo, en_curso):
+        self._espera = None
+        for producto in self.banda.cancelar(motivo, en_curso):
+            if producto not in self._atendidos:
+                self._anotar(producto, "no_retirado", motivo)
 
     def cerrar(self):
         self.apagar("programa cerrado")
@@ -135,32 +132,51 @@ class Automatico:
         self._hilo.join(6)
 
     # --- avisos de la cámara ---
-    def producto_fuera(self, producto, visto, por_el_borde=True):
-        """Un producto con defecto dejó de verse. visto: time.monotonic() de su última imagen.
+    def detectado(self, producto, entero):
+        """Un producto con defecto empieza a salir del cuadro. entero: time.monotonic() de su última
+        imagen entero; desde ahí cuenta el tiempo de la banda.
 
-        No bloquea: lo llama el hilo que sigue los productos.
+        Si se repite (volvió a verse entero) vale la hora más nueva. No bloquea: lo llama el hilo que
+        sigue los productos.
         """
+        with self._cond:
+            if self.activo and producto not in self._atendidos and not self.banda.defecto(producto, entero):
+                self._atendidos.add(producto)
+                self._anotar(producto, "no_retirado", "la banda no está encendida desde el programa")
+
+    def producto_fuera(self, producto, visto, por_el_borde=True):
+        """Un producto con defecto dejó de verse. Si no fue por el borde, alguien lo retiró: no se va."""
+        with self._cond:
+            if not self.activo or por_el_borde or producto in self._atendidos:
+                return
+            self._atendidos.add(producto)
+            if self._espera == producto:
+                self._espera = None
+            self._anotar(producto, "no_retirado", "desapareció sin salir por el borde de la imagen")
+            self.banda.desaparecido(producto)
+
+    # --- aviso de la banda ---
+    def banda_frenada(self, producto, tarde):
+        """El robot confirmó que la banda se frenó por este producto. tarde: segundos de retraso."""
         with self._cond:
             if not self.activo:
                 return
-            if not por_el_borde:
-                self._anotar(producto, "no_retirado",
-                             "desapareció sin salir por el borde de la imagen")
+            if tarde > TARDE_MAX_S:
+                self._atendidos.add(producto)
+                self._anotar(producto, "no_retirado", f"la banda se frenó {tarde:.1f} s tarde")
+                self.banda.tomado(producto)
                 return
-            self._pendientes.append({"producto": producto, "visto": visto})
-            self._cond.notify_all()
+            self._espera = producto
+            self._salir()
 
     # --- consulta ---
     def estado(self):
         """No consulta al robot."""
         with self._cond:
-            ahora = time.monotonic()
-            return {"activo": self.activo, "motivo": self.motivo, "delay_s": self.delay_s,
+            return {"activo": self.activo, "motivo": self.motivo,
                     "velocidad": self.velocidad, "velocidades": VELOCIDADES,
-                    "delay_max_s": DELAY_MAX_S, "en_curso": self._en_curso,
-                    "pendientes": [{"producto": p["producto"],
-                                    "faltan_s": round(max(0, p["visto"] + self.delay_s - ahora), 1)}
-                                   for p in self._pendientes],
+                    "en_curso": self._en_curso, "espera": self._espera,
+                    "pendientes": self.banda.pendientes(),
                     "totales": dict(self.totales), "historial": self.historial[::-1]}
 
     def _anotar(self, producto, resultado, detalle=""):
@@ -174,44 +190,40 @@ class Automatico:
 
     # --- hilo ---
     def _bucle(self):
-        proxima_vigilancia = 0.0
         while True:
-            vigilar = False
             with self._cond:
                 if self._fin:
                     return
-                ahora = time.monotonic()
                 if not self.activo:
                     self._cond.wait()
                     continue
-                for p in [p for p in self._pendientes if p["visto"] + self.delay_s <= ahora]:
-                    self._pendientes.remove(p)
-                    self._salir(p, ahora - p["visto"] - self.delay_s)
-                falta = min((p["visto"] + self.delay_s - ahora for p in self._pendientes),
-                            default=math.inf)
-                if self._en_curso is None and ahora >= proxima_vigilancia and falta > SIN_VIGILAR_S:
-                    vigilar, turno = True, self._turno
-                else:
-                    self._cond.wait(min(falta, self._vigilar_s))
-            if vigilar:
+                turno, libre = self._turno, self._en_curso is None
+            if libre:
                 self._vigilar(turno)
-                proxima_vigilancia = time.monotonic() + self._vigilar_s
+            with self._cond:
+                if not self._fin:
+                    self._cond.wait(self._vigilar_s)
 
-    def _salir(self, p, tarde):
-        if self._en_curso is not None:
-            self._anotar(p["producto"], "no_retirado", "el brazo estaba ocupado")
-        elif tarde > TARDE_MAX_S:
-            self._anotar(p["producto"], "no_retirado", f"se confirmó {tarde:.1f} s tarde")
-        else:
-            self._en_curso = p["producto"]
-            threading.Thread(target=self._ciclo, args=(p["producto"], self.velocidad, self._turno),
-                             name="descarte-ciclo", daemon=True).start()
+    def _salir(self):
+        """Manda el brazo por el producto que espera, si está libre. Con _cond tomado."""
+        producto = self._espera
+        if producto is None or self._en_curso is not None or not self.activo:
+            return
+        self._espera = None
+        self._atendidos.add(producto)
+        if self.banda.frena != producto:       # el operario la movió mientras tanto
+            self._anotar(producto, "no_retirado", "la banda se movió antes de que llegara el brazo")
+            return
+        self._en_curso = producto
+        threading.Thread(target=self._ciclo, args=(producto, self.velocidad, self._turno),
+                         name="descarte-ciclo", daemon=True).start()
 
     def _ciclo(self, producto, velocidad, turno):
         resultado, detalle = "fallido", ""
         try:
             segundos = self.control.ciclo(
-                velocidad, permitido=lambda: self.activo and self._turno == turno)
+                velocidad, permitido=lambda: self.activo and self._turno == turno,
+                al_subir=lambda: self.banda.tomado(producto))
             resultado, detalle = "retirado", f"{segundos:.1f} s"
         except Exception as e:  # noqa: BLE001 — cualquier fallo apaga el automático
             detalle = str(e) or type(e).__name__
@@ -222,6 +234,9 @@ class Automatico:
             self._anotar(producto, resultado, detalle)
             if resultado == "fallido" and self._turno == turno:
                 self.apagar(detalle)
+            elif resultado == "fallido":        # ya estaba apagado: la banda no debe esperar más
+                self.banda.cancelar(detalle)
+            self._salir()
             self._cond.notify_all()
 
     def _vigilar(self, turno):

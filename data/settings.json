@@ -1,7 +1,7 @@
 {
   "segmentation": {
     "mode": "trained",
-    "trained_threshold": null,
+    "trained_threshold": 4.5,
     "trained_margin": 2.0,
     "trained_morph_kernel": 5,
     "trained_l_weight": 0.05,
@@ -21,11 +21,11 @@
     "morph_kernel": 3,
     "border_margin_px": 1,
     "downscale": 2,
-    "mm_per_px": 0.50516778116522,
+    "mm_per_px": 0.4956424648982525,
     "size_check": true,
-    "size_tolerance": 0.05,
+    "size_tolerance": 0.03,
     "size_excess_check": true,
-    "size_excess_tolerance": 0.04
+    "size_excess_tolerance": 0.01
   },
   "live": {
     "inspect_frames_per_track": 2,

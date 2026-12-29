@@ -287,7 +287,7 @@ function every(ms, fn) { fn(); const id = setInterval(fn, ms); onLeave(() => cle
 
 const ROUTES = {
   panel: viewPanel, camara: viewCamera, productos: viewSkus, producto: viewSku, probar: viewTest,
-  vivo: viewLive, registros: viewRecords, metricas: viewMetrics, robot: viewRobot,
+  vivo: viewLive, registros: viewRecords, metricas: viewMetrics, robot: viewRobot, "robot-config": viewRobotConfig,
 };
 async function route() {
   cleanup.forEach((f) => { try { f(); } catch (_) { /* */ } });

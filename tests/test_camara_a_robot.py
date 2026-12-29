@@ -1,5 +1,5 @@
 """De punta a punta: video con producto sano, defectuoso y sano -> el brazo (simulado) retira solo el
-defectuoso, cuando pasó el delay desde que salió de la imagen. Usa la red real y ningún robot real."""
+defectuoso, en cuanto se frena la banda. Usa la red real y ningún robot real."""
 import time
 
 import cv2
@@ -15,7 +15,7 @@ from tests.test_automatico import preparar
 from tests.test_pipeline import png, product, wait_job
 
 pytestmark = pytest.mark.slow
-DELAY = 1.5
+DELAY = 0.5      # deja parte del producto todavía a la vista cuando sale el brazo
 
 
 def test_solo_se_retira_el_defectuoso(tmp_path):
@@ -47,8 +47,11 @@ def test_solo_se_retira_el_defectuoso(tmp_path):
         preparar(s.robot)
         c.post("/api/robot/habilitar", headers=h)
         c.post("/api/robot/espera", json={"velocidad": 500}, headers=h)
-        c.put("/api/robot/auto", json={"delay_s": DELAY, "velocidad": 500}, headers=h)
+        c.put("/api/robot/auto", json={"velocidad": 500}, headers=h)
         assert c.post("/api/robot/auto/activar", headers=h).status_code == 200
+
+        c.put("/api/robot/banda", json={"frenar_s": DELAY}, headers=h)
+        assert c.post("/api/robot/banda/encender", headers=h).status_code == 200
 
         avisos, salidas = [], []
         aviso, ciclo = s.auto.producto_fuera, s.robot.ciclo
@@ -61,6 +64,12 @@ def test_solo_se_retira_el_defectuoso(tmp_path):
             salidas.append(time.monotonic())
             return ciclo(*a, **k)
         s.live_engine().on_defect_gone, s.robot.ciclo = ver_aviso, ver_ciclo
+        enteros, defecto_banda = [], s.live.on_defect
+
+        def ver_entero(producto, hora):
+            enteros.append((producto, hora))
+            defecto_banda(producto, hora)
+        s.live.on_defect = ver_entero
 
         assert c.post("/api/live/start", json={"sku_mode": "fixed", "sku_id": sid}).status_code == 200
         limite = time.monotonic() + 45
@@ -69,11 +78,19 @@ def test_solo_se_retira_el_defectuoso(tmp_path):
             time.sleep(0.05)
         st, auto = c.get("/api/live/status").json(), s.auto.estado()
         c.post("/api/live/stop")
+        banda = list(sim.banda)
     sim.cerrar()
+    assert [b[1:] for b in banda] == [(2, 1), (2, 0), (2, 1)]     # solo el defectuoso frena la banda
+    assert [e[0] for e in enteros] == [avisos[0][0]]
+    print(f"\nentero por última vez {avisos[0][1] - enteros[0][1]:.3f} s antes de dejar de verse; "
+          f"frenó {banda[1][0] - enteros[0][1]:.3f} s después (delay 0,5)")
+    assert avisos[0][1] - enteros[0][1] > 0.3                  # tarda en terminar de salir de la imagen
+    assert DELAY <= banda[1][0] - enteros[0][1] <= DELAY + 0.15
+    assert 0 <= salidas[0] - banda[1][0] <= 0.1                # el brazo sale con el freno
+    assert banda[1][0] < salidas[0] < banda[2][0]      # arranca después de que el brazo salió a buscarlo
     assert st["counts"].get("defect") == len(avisos) == len(salidas) == 1, (st["counts"], avisos)
     assert st["counts"]["ok"] >= 2, st["counts"]
     assert auto["totales"] == {"retirado": 1} and avisos[0][2]
     defecto = next(r for r in st["recent"] if r["decision"] == "defect")
     assert auto["historial"][0]["producto"] == defecto["track_id"]
-    print(f"\nsalió {salidas[0] - avisos[0][1]:.3f} s después de verse por última vez (delay {DELAY})")
-    assert DELAY <= salidas[0] - avisos[0][1] <= DELAY + 0.15
+    print(f"el brazo salió {salidas[0] - banda[1][0]:.3f} s después de frenar la banda")

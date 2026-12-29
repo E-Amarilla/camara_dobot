@@ -20,6 +20,7 @@ class Simulador:
         self.alarmas = ""
         self.chocar = self.rechaza_borrar = self.rechaza_sensibilidad = False
         self.sensibilidad = None
+        self.banda, self.rechaza_banda = [], False     # (hora, salida, estado) inmediatas
         self._servidor = socket.create_server(("127.0.0.1", 0))
         self.puerto = self._servidor.getsockname()[1]
         threading.Thread(target=self._atender, daemon=True).start()
@@ -105,6 +106,11 @@ class Simulador:
                 self.cola.append((self.numero, tuple(map(int, re.findall(r"\d+", mensaje)))))
                 if not self.destino:
                     self._siguiente()
+        elif nombre == "DOInstant":
+            if self.rechaza_banda:
+                codigo = -1
+            else:
+                self.banda.append((time.monotonic(), *map(int, re.findall(r"\d+", mensaje))))
         elif nombre == "GetCurrentCommandID":
             valor = self.actual
         else:

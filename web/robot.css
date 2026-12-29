@@ -3,7 +3,7 @@
 #r-parar { position: sticky; top: 64px; z-index: 4; width: 100%; padding: 16px; font-size: 1.2rem; margin-bottom: 16px; }
 #r-alarma { border: 3px solid var(--bad); margin-bottom: 16px; }
 #r-alarma b { display: block; font-size: 1.15rem; }
-#r-auto input[type=number] { width: 110px; font-size: 1.1rem; }
+#r-auto input[type=number], #c-frenar { width: 110px; font-size: 1.1rem; }
 #r-auto .row { align-items: flex-end; }
 .robot-ejes button { min-width: 92px; justify-content: center; }
 .robot-puntos { display: grid; grid-template-columns: max-content 1fr; gap: 6px 12px; align-items: center; font-size: 0.88rem; }

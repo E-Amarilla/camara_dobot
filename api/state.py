@@ -12,6 +12,7 @@ import psutil
 
 from dobot.automatico import Automatico
 from dobot.control import Control
+from dobot.marcha import Marcha
 from dobot.robot import ErrorRobot, Robot
 from inspection.anomaly.features import FeatureExtractor, pick_device, shared_extractor
 from inspection.capture import CaptureWorker, Frame, VideoRecorder, build_source
@@ -119,7 +120,8 @@ class AppState:
         robot_dir = self.paths.root / "robot"
         robot_dir.mkdir(parents=True, exist_ok=True)
         self.robot = Control(robot_dir / "banda.json", connect_robot)
-        self.auto = Automatico(self.robot, robot_dir / "automatico.json")
+        self.banda = Marcha(self.robot, robot_dir / "marcha.json")
+        self.auto = Automatico(self.robot, self.banda, robot_dir / "automatico.json")
 
     def _belt_installed(self, model) -> None:
         """Banda recién entrenada: se pasa al modo entrenado y se guarda el ajuste."""
@@ -147,6 +149,7 @@ class AppState:
             self.live = LiveEngine(self.cfg, self.worker, self.segmenter, self.analyzer(), self.db, self.paths,
                                    self.product_extractor)
             self.live.on_defect_gone = self.auto.producto_fuera
+            self.live.on_defect = self.auto.detectado   # frena la banda y sale el brazo
         return self.live
 
     def warmup(self) -> None:
@@ -166,7 +169,11 @@ class AppState:
     def shutdown(self) -> None:
         self.auto.cerrar()
         try:
-            self.robot.cerrar()   # lo primero: robot parado y deshabilitado
+            self.banda.cerrar()   # antes de deshabilitar, por si el robot deja de aceptar la salida
+        except (ErrorRobot, OSError) as exc:
+            log.error("NO SE PUDO FRENAR LA BANDA (%s). PÁRELA A MANO", exc)
+        try:
+            self.robot.cerrar()   # robot parado y deshabilitado
         except (ErrorRobot, OSError) as exc:
             log.error("NO SE PUDO DESHABILITAR EL ROBOT (%s). USE LA PARADA DE EMERGENCIA", exc)
         self.gpu.stop()

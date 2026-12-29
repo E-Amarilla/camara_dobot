@@ -224,10 +224,11 @@ class Control:
             raise Rechazado("Pulsa antes Habilitar")
         return robot.pose()
 
-    def _ejecutar(self, robot, ordenes, destino, al_llegar=None):
+    def _ejecutar(self, robot, ordenes, destino, al_llegar=None, al_ver=None):
         """Encola las órdenes y vigila hasta terminar. Devuelve los segundos empleados.
 
         al_llegar encola una orden más, que el robot ejecuta en cuanto acaba de moverse.
+        al_ver(pose) se llama con cada posición leída durante el movimiento; no debe bloquear.
         """
         comienzo = time.monotonic()
         try:
@@ -253,6 +254,8 @@ class Control:
                     self._vigilar_alarma(modo, alarmas)
                     raise ErrorRobot(f"Movimiento interrumpido: {MODOS[modo]}, alarmas {alarmas}")
                 pose = robot.pose()
+                if al_ver:
+                    al_ver(pose)
                 # Terminado: última orden alcanzada, en reposo y en el destino.
                 if (modo == REPOSO and robot.orden_actual() >= ultimo
                         and math.dist(pose[:3], destino[:3]) <= TOLERANCIA_MM
@@ -329,6 +332,11 @@ class Control:
         if self._parar.wait(PINZA_CERRAR_S if cerrada else PINZA_ABRIR_S):
             raise ErrorRobot("Movimiento parado")
         self._cerrada = cerrada
+
+    # --- banda transportadora ---
+    def banda(self, en_marcha):
+        """Inmediata: no espera a que termine la operación en curso ni la interrumpe."""
+        self._usar(lambda r: r.banda(en_marcha))
 
     # --- cabezal ---
     def posicionar_cabezal(self):
@@ -414,15 +422,35 @@ class Control:
         self._validar_velocidad(velocidad)
         return self._exclusivo(lambda: self._usar(lambda r: self._descartar(r, velocidad)))
 
-    def _descartar(self, robot, velocidad):
+    def _descartar(self, robot, velocidad, al_subir=None):
         inicio = self._comprobar_descarte(robot)
         comienzo, descarte = time.monotonic(), tuple(self.puntos[DESCARTE])
-        self._recorrer(robot, inicio, self._ruta(inicio, descarte), velocidad,
-                       radio=RADIO_ESQUINA_MM)
+        ruta = self._ruta(inicio, descarte)
+        self._recorrer(robot, inicio, ruta, velocidad, radio=RADIO_ESQUINA_MM,
+                       al_ver=self._aviso_subida(inicio, ruta, al_subir))
+        if al_subir:
+            al_subir()          # por si no se leyó ninguna posición a tiempo; repetirlo no hace nada
         self._accionar_pinza(robot, False)
         inicio = robot.pose()
         self._recorrer(robot, inicio, self._ruta(inicio, self._espera()), velocidad)
         return time.monotonic() - comienzo
+
+    @staticmethod
+    def _aviso_subida(inicio, ruta, al_subir):
+        """Avisa al terminar de subir con el producto: donde empieza la curva hacia el descarte."""
+        if al_subir is None:
+            return None
+        subida = max(0, ruta[0][2] - inicio[2])
+        arriba = inicio[2] + subida - min(RADIO_ESQUINA_MM, subida / 2) - TOLERANCIA_MM
+        avisado = False
+
+        def ver(pose):
+            nonlocal avisado
+            # Si ya va de lado es que subió, aunque no se leyera la posición de arriba.
+            if not avisado and (pose[2] >= arriba or math.dist(pose[:2], inicio[:2]) > 5):
+                avisado = True
+                al_subir()
+        return ver
 
     def _comprobar_descarte(self, robot):
         inicio = self._comprobar_banda(robot)
@@ -431,11 +459,12 @@ class Control:
         self._comprobar_alcance(inicio, self.puntos[DESCARTE], self.puntos[PRODUCTO])
         return inicio
 
-    def ciclo(self, velocidad, permitido=lambda: True):
+    def ciclo(self, velocidad, permitido=lambda: True, al_subir=None):
         """Circuito completo: abrir, tomar el producto, descartarlo y volver a esperar.
 
         permitido() se mira con la parada ya rearmada: quien ordena el ciclo desde otro hilo no
         puede ganarle a un PARAR que llegue justo antes de empezar.
+        al_subir() avisa de que el brazo ya subió con el producto (antes de descartarlo).
         """
         self._validar_velocidad(velocidad)
 
@@ -445,7 +474,7 @@ class Control:
             comienzo = time.monotonic()
             self._comprobar_descarte(robot)     # todo se valida antes de empezar a moverse
             self._buscar(robot, velocidad, True)
-            self._descartar(robot, velocidad)
+            self._descartar(robot, velocidad, al_subir)
             return time.monotonic() - comienzo
         return self._exclusivo(lambda: self._usar(completo))
 
@@ -461,7 +490,7 @@ class Control:
         seguro = max(inicio[2], altura_segura(self.puntos))
         return self._recorrer(robot, inicio, [(*inicio[:2], seguro)], velocidad)
 
-    def _recorrer(self, robot, inicio, plan, velocidad, al_llegar=None, radio=0):
+    def _recorrer(self, robot, inicio, plan, velocidad, al_llegar=None, radio=0, al_ver=None):
         """Rectas enteras y sin enlazar: enlazarlas recortaría la esquina hacia el borde.
 
         Con radio se redondea solo la esquina entre subir y desplazarse. Esa esquina está como
@@ -485,7 +514,7 @@ class Control:
                             math.dist(poses[0][:3], poses[1][:3]) / 2)
         return self._ejecutar(
             robot, [lambda p=p, r=r: robot.iniciar_movimiento(p, velocidad, radio=r)
-                    for p, r in zip(poses, radios)], poses[-1], al_llegar)
+                    for p, r in zip(poses, radios)], poses[-1], al_llegar, al_ver)
 
     @staticmethod
     def _validar_velocidad(velocidad):

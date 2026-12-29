@@ -9,7 +9,8 @@ from fastapi.testclient import TestClient
 from api.app import create_app
 from dobot.automatico import Automatico
 from dobot.control import Control, Rechazado
-from dobot.robot import Robot
+from dobot.marcha import Marcha
+from dobot.robot import ErrorRobot, Robot
 from inspection.core.config import SystemConfig
 from inspection.engine.live import LiveEngine
 from tests.dobot.simulador import Simulador
@@ -34,26 +35,35 @@ def equipo(tmp_path):
     sim = Simulador(velocidad=3000)
     c = Control(tmp_path / "banda.json", lambda: Robot("127.0.0.1", sim.puerto, espera=2))
     preparar(c)
-    a = Automatico(c, tmp_path / "auto.json", vigilar_s=0.1)
+    m = Marcha(c, tmp_path / "marcha.json")
+    a = Automatico(c, m, tmp_path / "auto.json", vigilar_s=0.1)
     c.habilitar()
     c.buscar(500, bajar=False)
-    a.configurar(0.3, 500)
+    a.configurar(500)
+    m.configurar(0.3)
+    m.encender()
     sim.movs = lambda: sim.comandos().count("MovL")
     sim.base = sim.movs()
     yield sim, c, a
+    sim.rechaza_banda = False
     a.cerrar()
+    try:
+        m.cerrar()
+    except (ErrorRobot, OSError):       # pruebas que cortan la red
+        pass
     if c._robot:
         c._robot.__exit__()
     sim.cerrar()
 
 
-def test_respeta_el_delay_y_hace_el_ciclo(equipo):
+def test_sale_al_frenar_la_banda_y_hace_el_ciclo(equipo):
     sim, c, a = equipo
     a.activar()
     visto = time.monotonic()
-    a.producto_fuera(7, visto)
+    a.detectado(7, visto)
     esperar(lambda: a._en_curso == 7)
     assert 0.28 <= time.monotonic() - visto <= 0.6
+    assert [b[2] for b in sim.banda] == [1, 0] and time.monotonic() - sim.banda[1][0] < 0.15
     esperar(lambda: a.totales["retirado"] == 1)
     assert [s[:2] for s in sim.salidas] == [(1, 0), (1, 1), (1, 0)]
     assert sim.pose[:3] == [0, -600, 150] and a.activo
@@ -61,39 +71,77 @@ def test_respeta_el_delay_y_hace_el_ciclo(equipo):
 
 def test_apagado_no_se_mueve(equipo):
     sim, _, a = equipo
-    a.producto_fuera(1, time.monotonic())
+    a.detectado(1, time.monotonic())
     time.sleep(0.6)
     assert sim.movs() == sim.base and a.historial == []
 
 
-def test_ocupado_no_va_despues(equipo):
+def test_ocupado_la_banda_espera_y_va_despues(equipo):
     sim, _, a = equipo
+    sim.velocidad = 1000
     a.activar()
     t = time.monotonic()
-    a.producto_fuera(1, t)
-    a.producto_fuera(2, t + 0.2)
-    esperar(lambda: a.totales["retirado"] == 1)
+    a.detectado(1, t)
+    a.detectado(2, t + 0.05)
+    esperar(lambda: a._espera == 2)
+    assert a._en_curso == 1 and sim.banda[-1][2] == 0        # frenada mientras descarta el primero
+    esperar(lambda: a.totales["retirado"] == 2)
+    assert a.totales == {"retirado": 2} and sim.movs() == sim.base + 12
+    esperar(lambda: [b[2] for b in sim.banda] == [1, 0, 1, 0, 1])
+
+
+def test_sin_freno_confirmado_no_sale(equipo):
+    sim, _, a = equipo
+    a.activar()
+    sim.rechaza_banda = True
+    a.detectado(1, time.monotonic())
+    esperar(lambda: a.banda.error)
+    time.sleep(0.3)
+    assert sim.movs() == sim.base and a._en_curso is None
+    a.banda._sin_avisar -= 2                      # como si hubiera tardado en aceptar el freno
+    sim.rechaza_banda = False
+    esperar(lambda: a.totales["no_retirado"] == 1)
+    esperar(lambda: a.banda.salida == 1)          # el producto ya pasó: la banda sigue
+    assert sim.movs() == sim.base and "tarde" in a.historial[0]["detalle"]
+
+
+def test_banda_apagada_no_va(equipo):
+    sim, _, a = equipo
+    a.activar()
+    a.banda.apagar()
+    a.detectado(1, time.monotonic())
     time.sleep(0.5)
-    assert a.totales == {"retirado": 1, "no_retirado": 1}
-    assert next(h for h in a.historial if h["producto"] == 2)["detalle"] == "el brazo estaba ocupado"
+    assert sim.movs() == sim.base and "no está encendida" in a.historial[0]["detalle"]
+
+
+def test_si_la_banda_se_movio_no_va(equipo):
+    sim, _, a = equipo
+    sim.velocidad = 300
+    a.activar()
+    a.detectado(1, time.monotonic())
+    esperar(lambda: a._en_curso == 1)
+    a.detectado(2, time.monotonic())
+    esperar(lambda: a._espera == 2)
+    a.banda.encender()                            # el operario la mueve mientras esperaba al brazo
+    esperar(lambda: a.totales["retirado"] == 1 and a.totales["no_retirado"] == 1)
     assert sim.movs() == sim.base + 6
 
 
-def test_delay_se_cambia_con_un_producto_esperando(equipo):
+def test_el_tiempo_se_cambia_con_un_producto_esperando(equipo):
     _, _, a = equipo
-    a.configurar(60, 500)
+    a.banda.configurar(60)
     a.activar()
-    a.producto_fuera(1, time.monotonic())
+    a.detectado(1, time.monotonic())
     time.sleep(0.1)
     assert a.estado()["pendientes"][0]["faltan_s"] > 50
-    a.configurar(0.2, 500)
+    a.banda.configurar(0.2)
     esperar(lambda: a.totales["retirado"] == 1)
 
 
 def test_demasiado_tarde_o_no_salio_por_el_borde(equipo):
     sim, _, a = equipo
     a.activar()
-    a.producto_fuera(1, time.monotonic() - 5)
+    a.detectado(1, time.monotonic() - 5)
     a.producto_fuera(2, time.monotonic(), por_el_borde=False)
     esperar(lambda: a.totales["no_retirado"] == 2)
     assert sim.movs() == sim.base
@@ -102,7 +150,7 @@ def test_demasiado_tarde_o_no_salio_por_el_borde(equipo):
 def test_parar_cancela_lo_pendiente_y_apaga(equipo):
     sim, _, a = equipo
     a.activar()
-    a.producto_fuera(1, time.monotonic())
+    a.detectado(1, time.monotonic())
     a.parar()
     time.sleep(0.6)
     assert not a.activo and sim.movs() == sim.base and a.totales["no_retirado"] == 1
@@ -112,7 +160,7 @@ def test_parar_en_pleno_ciclo(equipo):
     sim, _, a = equipo
     sim.velocidad = 60
     a.activar()
-    a.producto_fuera(1, time.monotonic())
+    a.detectado(1, time.monotonic())
     esperar(lambda: sim.movs() > sim.base)
     a.parar()
     esperar(lambda: a._en_curso is None)
@@ -136,7 +184,7 @@ def test_choque_apaga(equipo):
     sim, c, a = equipo
     a.activar()
     sim.chocar = True
-    a.producto_fuera(1, time.monotonic())
+    a.detectado(1, time.monotonic())
     esperar(lambda: a.totales["fallido"] == 1)
     assert not a.activo and c.alarma["colision"]
 
@@ -174,12 +222,14 @@ def test_no_se_enciende_si_no_puede_trabajar(equipo):
 
 def test_parametros_se_guardan_y_validan(equipo, tmp_path):
     _, c, a = equipo
-    a.configurar(3.7, 250)
-    for malo in ((-1, 250), (float("nan"), 250), (500, 250), (1, 9999)):
-        with pytest.raises(Rechazado):
-            a.configurar(*malo)
-    b = Automatico(c, tmp_path / "auto.json")
-    assert (b.delay_s, b.velocidad, b.activo) == (3.7, 250, False)
+    with pytest.raises(Rechazado):
+        a.configurar(9999)
+    viejo = tmp_path / "viejo.json"               # guardado cuando el brazo tenía delay
+    viejo.write_text('{"delay_s": 1.5, "velocidad": 250}', encoding="utf-8")
+    b = Automatico(c, a.banda, viejo)
+    assert (b.velocidad, b.activo) == (250, False)
+    b.configurar(50)
+    assert "delay" not in viejo.read_text(encoding="utf-8")
     b.cerrar()
 
 
@@ -232,8 +282,8 @@ def test_api_robot(servidor):
     r = c.post("/api/robot/auto/activar", headers=h)
     assert r.status_code == 409 and "espera" in r.json()["detail"]
     assert c.post("/api/robot/espera", json={"velocidad": 500}, headers=h).status_code == 200
-    assert c.put("/api/robot/auto", json={"delay_s": 2.5, "velocidad": 250}, headers=h).json()["delay_s"] == 2.5
-    assert c.put("/api/robot/auto", json={"delay_s": -1, "velocidad": 250}, headers=h).status_code == 409
+    assert c.put("/api/robot/auto", json={"velocidad": 250}, headers=h).json()["velocidad"] == 250
+    assert c.put("/api/robot/auto", json={"velocidad": 251}, headers=h).status_code == 409
     assert c.post("/api/robot/auto/activar", headers=h).json()["activo"]
     r = c.post("/api/robot/mover", json={"eje": "x", "sentido": 1, "paso": 1}, headers=h)
     assert r.status_code == 409 and "automático" in r.json()["detail"]

@@ -15,7 +15,7 @@ PUERTO_ORDENES = 29999
 # Únicos comandos que se pueden enviar.
 COMANDOS_PERMITIDOS = frozenset({
     "RobotMode", "GetErrorID", "GetPose", "GetAngle", "GetCurrentCommandID",   # lectura
-    "EnableRobot", "DisableRobot", "MovL", "Stop", "DO", "ClearError",      # control
+    "EnableRobot", "DisableRobot", "MovL", "Stop", "DO", "DOInstant", "ClearError",   # control
     "SetCollisionLevel",
 })
 
@@ -27,6 +27,7 @@ VELOCIDAD_MAX = 1000     # mm/s
 GIRO_PORCENTAJE = 10    # % de velocidad al enderezar el cabezal
 TOLERANCIA_MM = 0.3
 SALIDA_PINZA = 1        # salida digital DO del controlador: 1 cierra, 0 abre
+SALIDA_BANDA = 2        # 1 banda en marcha, 0 frenada
 
 DESHABILITADO, REPOSO, MOVIENDO = 4, 5, 7
 CON_ERROR, COLISION = 9, 11
@@ -174,6 +175,10 @@ class Robot:
     def pinza(self, cerrar):
         """Encola cerrar o abrir la pinza: actúa al terminar los movimientos anteriores."""
         self._enviar("DO", f"{SALIDA_PINZA},{int(bool(cerrar))}")
+
+    def banda(self, en_marcha):
+        """Arranca o frena la banda ya, aunque el brazo se esté moviendo (no pasa por la cola)."""
+        self._enviar("DOInstant", f"{SALIDA_BANDA},{int(bool(en_marcha))}")
 
     def orden_actual(self):
         """Número de la orden que se está ejecutando."""

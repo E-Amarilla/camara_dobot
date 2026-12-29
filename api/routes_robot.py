@@ -35,8 +35,11 @@ class Ajustes(BaseModel):
 
 
 class Parametros(BaseModel):
-    delay_s: float
     velocidad: int
+
+
+class Banda(BaseModel):
+    frenar_s: float
 
 
 def solo_este_equipo(request: Request) -> None:
@@ -82,31 +85,56 @@ def install(app: FastAPI, S) -> None:
     def estado():
         return con_robot(S().robot.estado)
 
+    def auto():
+        return {**S().auto.estado(), "banda": S().banda.estado()}
+
     # ---- descarte automático ----
     @r.get("/auto")
     def auto_estado():
-        return S().auto.estado()
+        return auto()
 
     @r.put("/auto")
     def auto_configurar(p: Parametros):
-        S().auto.configurar(p.delay_s, p.velocidad)
-        return S().auto.estado()
+        S().auto.configurar(p.velocidad)
+        return auto()
 
     @r.post("/auto/activar")
     def auto_activar():
         con_robot(S().auto.activar)
-        return S().auto.estado()
+        return auto()
 
     @r.post("/auto/apagar")
     def auto_apagar():
         S().auto.apagar()
-        return S().auto.estado()
+        return auto()
 
     # ---- siempre disponibles ----
     @r.post("/parar")
     def parar():
-        con_robot(S().auto.parar)
+        try:
+            con_robot(S().auto.parar)      # primero el brazo; la banda se frena aunque esto falle
+        finally:
+            con_robot(S().banda.parar)
         return {}
+
+    @r.get("/banda")
+    def banda_estado():
+        return S().banda.estado()
+
+    @r.put("/banda")
+    def banda_configurar(b: Banda):
+        S().banda.configurar(b.frenar_s)
+        return S().banda.estado()
+
+    @r.post("/banda/encender")
+    def banda_encender():
+        con_robot(S().banda.encender)
+        return S().banda.estado()
+
+    @r.post("/banda/apagar")
+    def banda_apagar():
+        con_robot(S().banda.apagar)
+        return S().banda.estado()
 
     @r.post("/deshabilitar")
     def deshabilitar():

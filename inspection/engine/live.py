@@ -148,6 +148,9 @@ class LiveEngine:
         self.sku_id: int | None = None
         # aviso (track_id, t_capture de su última imagen, ¿salió por el borde?) por cada DEFECTO que se fue
         self.on_defect_gone = None
+        # aviso (track_id, t_capture de su última imagen ENTERO en el cuadro) por cada DEFECTO que empieza a
+        # salir. Si después se lo vuelve a ver entero, se repite con la hora nueva
+        self.on_defect = None
         self._reset_stats()
 
     def _reset_stats(self) -> None:
@@ -503,7 +506,11 @@ class LiveEngine:
         for t in alive:
             if t.matched_now:
                 c = by_det.get(id(t.det))
-                t.data["last_seen"] = (f.t_capture, bool(c.raw.touches_border if c else t.det.touches_border))
+                border = bool(c.raw.touches_border if c else t.det.touches_border)
+                t.data["last_seen"] = (f.t_capture, border)
+                if not border:
+                    t.data["whole"] = f.t_capture
+                self._notify_defect(t)   # si todavía no hay decisión, se avisa al tomarla (_finalize)
         for t in closed:
             t.data["gone"] = True
             self._notify_gone(t)   # si todavía no hay decisión, se avisa al tomarla (_finalize)
@@ -590,6 +597,25 @@ class LiveEngine:
         except Exception:  # noqa: BLE001 — el robot no debe frenar la inspección
             log.exception("Falló el aviso de producto con defecto fuera de la imagen")
 
+    def _notify_defect(self, t: Track) -> None:
+        """Avisa cuando un producto con defecto deja de verse entero (señal del brazo y de la banda).
+
+        Que toca el borde se sabe un cuadro después: se manda la hora del último cuadro en que estaba entero.
+        Si nunca se lo vio entero (no cabe en el cuadro), vale su última imagen al decidir."""
+        if self.on_defect is None or self._stop.is_set() or t.data.get("final") != "defect":
+            return
+        seen, border = t.data["last_seen"]
+        if not border:      # sigue entero a la vista, o desapareció sin llegar al borde
+            return
+        whole = t.data.setdefault("whole", seen)
+        if t.data.get("whole_notified") == whole:
+            return
+        t.data["whole_notified"] = whole
+        try:
+            self.on_defect(t.id, whole)
+        except Exception:  # noqa: BLE001 — la banda no debe frenar la inspección
+            log.exception("Falló el aviso de producto con defecto detectado")
+
     def _finalize(self, t: Track, f: Frame) -> None:
         t.data["counted"] = True
         with self._lock:
@@ -606,6 +632,7 @@ class LiveEngine:
         t.data["final"] = fd.decision
         t.data["final_score"] = fd.score
         t.data["final_reason"] = reason
+        self._notify_defect(t)   # antes de guardar imágenes y registro, que demoran
         sid = self.session_id
         crop_rel = heat_rel = ""
         if fd.evidence is not None and fd.evidence[1] is not None:
